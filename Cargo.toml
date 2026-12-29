@@ -1,0 +1,20 @@
+[package]
+name = "toucan_rain"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.88"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "sdk/pengvin-mod" }
+
+[workspace]
+
+[profile.release]
+lto = true
+strip = true
+opt-level = 3

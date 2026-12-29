@@ -1,0 +1,10 @@
+Toucan Rain — Audio Credits (All Creative Commons 0 / Public Domain)
+
+- car_rain_light.wav & metal_shelter.wav:
+  Derived from "RAINMetl_Light Rain On Metal" by petruchio_ru (Freesound #806145, CC0 1.0 Public Domain)
+- car_rain_heavy.wav:
+  Derived from "big rain on the metal roof" by musmaster (Freesound #693095, CC0 1.0 Public Domain)
+- thunder_1.wav:
+  Derived from "Thunder Clap OWB KY 441x16.wav" by Dave Welsh (Freesound #194364, CC0 1.0 Public Domain)
+- thunder_2.wav:
+  Derived from "Thunder clap" by foranjeff (Freesound #862637, CC0 1.0 Public Domain)
