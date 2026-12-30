@@ -341,29 +341,30 @@ impl Engine {
     pub fn render(&mut self, out: &mut [f32]) {
         self.glide_params();
         let p = self.now;
-        let rain = p.rain.clamp(0.0, 1.0);
+        let rain = p.rain.clamp(0.0, 1.45);
+        let norm = rain.clamp(0.0, 1.0);
         let roof = p.roof.clamp(0.0, 1.0);
         // Equal-power crossfade from the light loop to the heavy one.
-        let blend = smoothstep((rain - 0.2) / 0.7) * FRAC_PI_2;
+        let blend = smoothstep((norm - 0.15) / 0.80) * FRAC_PI_2;
         let speed = 1.0 + 0.25 * (p.speed / 30.0).clamp(0.0, 1.0);
         let open = 1.1 - 0.1 * p.seal.clamp(0.0, 1.0);
         let car = self.car
             * (1.0 - roof)
-            * (rain * 5.0).min(1.0)
-            * (0.4 + 0.6 * rain)
+            * rain.powf(1.45).min(1.4)
             * speed
             * open
             * p.cabin_gain
             * CAR_GAIN;
         let (light, heavy) = (car * blend.cos(), car * blend.sin());
-        let metal = self.metal * roof * rain * p.shelter_gain * METAL_GAIN;
+        let metal = self.metal * roof * rain.powf(1.35) * p.shelter_gain * METAL_GAIN;
         let foliage = if p.foliage > 0.05 {
             p.foliage.min(1.0)
         } else {
             0.0
         };
-        let leaves = self.outside * foliage * rain * p.shelter_gain * LEAF_GAIN;
-        let cabin_k = coef(self.cabin_cutoff);
+        let leaves = self.outside * foliage * rain.powf(1.35) * p.shelter_gain * LEAF_GAIN;
+        // Drizzle sounds delicate, a downpour drums with more body.
+        let cabin_k = coef((self.cabin_cutoff * (0.72 + 0.38 * norm)).clamp(350.0, 5200.0));
         let (leaf_high, leaf_low) = (coef(900.0), coef(3_500.0));
 
         for frame in out.as_chunks_mut::<2>().0 {
@@ -607,6 +608,50 @@ mod tests {
         assert!(brightness(1.0, 0.0) > 3.0 * brightness(0.15, 0.0));
         assert!(brightness(0.6, 0.0) > brightness(0.6, 1.0));
         assert!((cabin_hz(0.0) - 4_200.0).abs() < 1.0 && (cabin_hz(1.0) - 650.0).abs() < 1.0);
+    }
+
+    /// RMS once the levels have settled.
+    fn settled_rms(set: Samples, params: Params) -> f32 {
+        let mut e = Engine::new(7, set);
+        e.set(params);
+        let out = render_seconds(&mut e, 3.0);
+        let tail = &out[out.len() - 9_600..];
+        (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn loudness_steps_up_with_rain_in_the_car_and_under_cover() {
+        let car = |r| params(true, r);
+        let metal = |r| Params {
+            roof: 1.0,
+            material: Material::Metal,
+            ..params(false, r)
+        };
+        let leaves = |r| Params {
+            foliage: 1.0,
+            ..params(false, r)
+        };
+        for at in [&car as &dyn Fn(f32) -> Params, &metal, &leaves] {
+            let [drizzle, rain, heavy, storm] =
+                [0.2, 0.6, 0.9, 1.0].map(|r| settled_rms(samples(), at(r)));
+            assert!(drizzle > 0.0 && rain > 2.0 * drizzle);
+            assert!(heavy > 1.3 * rain && storm > heavy);
+        }
+    }
+
+    #[test]
+    fn light_loop_leads_in_drizzle_and_heavy_loop_in_storms() {
+        let light = Samples {
+            car_heavy: None,
+            ..samples()
+        };
+        let heavy = Samples {
+            car_light: None,
+            ..samples()
+        };
+        let at = |set: &Samples, r| settled_rms(set.clone(), params(true, r));
+        assert!(at(&light, 0.2) > 10.0 * at(&heavy, 0.2));
+        assert!(at(&heavy, 0.95) > 10.0 * at(&light, 0.95));
     }
 
     #[test]

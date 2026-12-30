@@ -66,6 +66,15 @@ fn takes_weather(request: Request) -> bool {
     )
 }
 
+/// Rain as heard: denser 3D raindrops sound like more rain on the roof.
+fn audio_rain(rain: f32, particles: bool, density: f32) -> f32 {
+    if particles && rain > 0.01 {
+        (rain * density.powf(0.65)).clamp(0.0, 1.45)
+    } else {
+        rain
+    }
+}
+
 /// Whether "clear weather" has anything to move away from.
 fn needs_clear_transition(manual: bool, running: bool, current: Option<Weather>) -> bool {
     manual || running || current != Some(Weather::Clear)
@@ -432,7 +441,7 @@ impl NativeMod for ToucanRain {
 
         let params = Params {
             active: true,
-            rain,
+            rain: audio_rain(rain, cfg.particles.enabled, cfg.particles.density),
             roof: above.roof,
             foliage: above.foliage,
             material: above.material,
@@ -512,6 +521,15 @@ declare_mod!(ToucanRain);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raindrop_density_scales_the_heard_rain() {
+        assert!(audio_rain(0.6, true, 2.0) > audio_rain(0.6, true, 1.0));
+        assert!(audio_rain(0.6, true, 0.5) < 0.6);
+        assert_eq!(audio_rain(1.0, true, 2.5), 1.45);
+        assert_eq!(audio_rain(0.6, false, 2.0), 0.6);
+        assert_eq!(audio_rain(0.0, true, 2.0), 0.0);
+    }
 
     #[test]
     fn started_weather_thaws_a_frozen_sky() {
