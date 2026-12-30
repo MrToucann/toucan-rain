@@ -22,7 +22,7 @@ pub const TARGET_FRAMES: usize = 1_152;
 const SPEED_OF_SOUND: f32 = 343.0;
 pub const MIN_STRIKE_M: f32 = 220.0;
 pub const MAX_STRIKE_M: f32 = 3_200.0;
-const CAR_GAIN: f32 = 0.22;
+const CAR_GAIN: f32 = 0.28;
 const METAL_GAIN: f32 = 0.32;
 const LEAF_GAIN: f32 = 0.05;
 const THUNDER_GAIN: f32 = 0.9;
@@ -99,9 +99,14 @@ pub fn strike_pan(bearing: f32, camera_yaw: f32) -> f32 {
     -(bearing - camera_yaw).sin()
 }
 
-/// The cabin low-pass: 4200 Hz with windows and doors open, 650 Hz sealed.
+/// The cabin low-pass, per pole: 2200 Hz with windows and doors open, 300 Hz sealed.
 pub fn cabin_hz(seal: f32) -> f32 {
-    4_200.0 * (650.0f32 / 4_200.0).powf(seal.clamp(0.0, 1.0))
+    2_200.0 * (300.0f32 / 2_200.0).powf(seal.clamp(0.0, 1.0))
+}
+
+/// Stereo width of the car roof loop: 15% sealed, 70% open.
+fn cabin_width(seal: f32) -> f32 {
+    0.15 + 0.55 * (1.0 - seal.clamp(0.0, 1.0))
 }
 
 /// Air absorption: 1800 Hz close by, 260 Hz far away, 220 Hz indoors. A roofed cabin (`car` 0..1)
@@ -233,7 +238,7 @@ pub struct Engine {
     light_at: usize,
     heavy_at: usize,
     metal_at: usize,
-    cabin_lpf: [[Pole; 2]; 2],
+    cabin_lpf: [[Pole; 4]; 2],
     leaf_pink: [Pink; 2],
     leaf_high: [Pole; 2],
     leaf_low: [Pole; 2],
@@ -251,7 +256,7 @@ impl Engine {
             car: 0.0,
             metal: 0.0,
             outside: 0.0,
-            cabin_cutoff: 4_200.0,
+            cabin_cutoff: cabin_hz(0.0),
             samples,
             rng,
             light_at: 0,
@@ -371,16 +376,21 @@ impl Engine {
         };
         let leaves = self.outside * foliage * rain.powf(1.35) * p.shelter_gain * LEAF_GAIN;
         // Drizzle sounds delicate, a downpour drums with more body.
-        let cabin_k = coef((self.cabin_cutoff * (0.72 + 0.38 * norm)).clamp(350.0, 5200.0));
+        let cabin_k = coef((self.cabin_cutoff * (0.80 + 0.30 * norm)).clamp(220.0, 2_800.0));
         let (leaf_high, leaf_low) = (coef(900.0), coef(3_500.0));
+        let width = cabin_width(p.seal);
 
         for frame in out.as_chunks_mut::<2>().0 {
             let a = looped(&self.samples.car_light, &mut self.light_at);
             let b = looped(&self.samples.car_heavy, &mut self.heavy_at);
             let m = looped(&self.samples.metal, &mut self.metal_at);
             let storm = self.thunder_frame(p.thunder_gain);
+            let raw: [f32; 2] = [0, 1].map(|i| a[i] * light + b[i] * heavy);
+            let mid = 0.5 * (raw[0] + raw[1]);
+            let side = 0.5 * (raw[0] - raw[1]);
+            let cabin_in = [mid + side * width, mid - side * width];
             for i in 0..2 {
-                let mut cabin = a[i] * light + b[i] * heavy;
+                let mut cabin = cabin_in[i];
                 for pole in &mut self.cabin_lpf[i] {
                     cabin = pole.low(cabin, cabin_k);
                 }
@@ -616,7 +626,34 @@ mod tests {
     fn car_loops_crossfade_with_rain_and_close_with_the_cabin() {
         assert!(brightness(1.0, 0.0) > 3.0 * brightness(0.15, 0.0));
         assert!(brightness(0.6, 0.0) > brightness(0.6, 1.0));
-        assert!((cabin_hz(0.0) - 4_200.0).abs() < 1.0 && (cabin_hz(1.0) - 650.0).abs() < 1.0);
+        assert!((cabin_hz(0.0) - 2_200.0).abs() < 1e-3 && (cabin_hz(1.0) - 300.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_sealed_cabin_narrows_the_roof_loop() {
+        assert!((cabin_width(1.0) - 0.15).abs() < 1e-6 && (cabin_width(0.0) - 0.70).abs() < 1e-6);
+        // A left-only recording: the right channel only gets what the narrowing folds over.
+        let left_only: Option<Clip> =
+            tone(200.0, 4_800).map(|clip| Arc::new(clip.iter().map(|f| [f[0], 0.0]).collect()));
+        let right_to_left = |seal| {
+            let mut e = Engine::new(
+                9,
+                Samples {
+                    car_light: left_only.clone(),
+                    ..Samples::default()
+                },
+            );
+            e.set(Params {
+                seal,
+                ..params(true, 0.2)
+            });
+            let out = render_seconds(&mut e, 3.0);
+            let tail = &out[out.len() - 9_600..];
+            let level = |c: usize| tail.iter().skip(c).step_by(2).map(|x| x.abs()).sum::<f32>();
+            level(1) / level(0)
+        };
+        assert!((right_to_left(1.0) - 0.85 / 1.15).abs() < 0.01);
+        assert!((right_to_left(0.0) - 0.30 / 1.70).abs() < 0.01);
     }
 
     /// RMS once the levels have settled.
@@ -640,11 +677,35 @@ mod tests {
             foliage: 1.0,
             ..params(false, r)
         };
+        // Both car tones sit under the cabin low-pass, so this measures the level curve and not
+        // the filter; the shipped recordings are checked below.
+        let set = Samples {
+            car_heavy: tone(200.0, 4_800),
+            ..samples()
+        };
         for at in [&car as &dyn Fn(f32) -> Params, &metal, &leaves] {
             let [drizzle, rain, heavy, storm] =
-                [0.2, 0.6, 0.9, 1.0].map(|r| settled_rms(samples(), at(r)));
+                [0.2, 0.6, 0.9, 1.0].map(|r| settled_rms(set.clone(), at(r)));
             assert!(drizzle > 0.0 && rain > 2.0 * drizzle);
             assert!(heavy > 1.3 * rain && storm > heavy);
+        }
+    }
+
+    #[test]
+    fn the_shipped_car_loops_step_up_with_rain_sealed_and_open() {
+        let (set, count) = Samples::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("sounds"));
+        assert_eq!(count, 5);
+        for seal in [0.0, 1.0] {
+            let [drizzle, rain, heavy, storm] = [0.2, 0.6, 0.9, 1.0].map(|r| {
+                settled_rms(
+                    set.clone(),
+                    Params {
+                        seal,
+                        ..params(true, r)
+                    },
+                )
+            });
+            assert!(drizzle > 0.0 && rain > drizzle && heavy > rain && storm > heavy);
         }
     }
 

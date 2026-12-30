@@ -216,7 +216,9 @@ impl Runtime {
             }
             Request::Dry => {
                 self.wetness.reset();
-                self.forced_wet = false;
+                self.unforce_wetness(game);
+                // Also when nothing is forced here: an earlier run may have left an override.
+                game.clear_wetness();
                 game.remove_wetness();
                 "Roads dried".into()
             }
