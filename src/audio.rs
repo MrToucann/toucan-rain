@@ -22,8 +22,8 @@ pub const TARGET_FRAMES: usize = 1_152;
 const SPEED_OF_SOUND: f32 = 343.0;
 pub const MIN_STRIKE_M: f32 = 220.0;
 pub const MAX_STRIKE_M: f32 = 3_200.0;
-const CAR_GAIN: f32 = 0.8;
-const METAL_GAIN: f32 = 0.7;
+const CAR_GAIN: f32 = 0.22;
+const METAL_GAIN: f32 = 0.32;
 const LEAF_GAIN: f32 = 0.05;
 const THUNDER_GAIN: f32 = 0.9;
 
@@ -607,7 +607,7 @@ mod tests {
         });
         let out = render_seconds(&mut e, 3.0);
         let left: Vec<f32> = out.iter().step_by(2).copied().skip(96_000).collect();
-        assert!(peak(&left) > 0.02 && peak(&left) <= 1.0);
+        assert!(peak(&left) > 0.005 && peak(&left) <= 1.0);
         left.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f32>()
             / left.iter().map(|x| x.abs()).sum::<f32>()
     }
