@@ -23,7 +23,10 @@ const NAMES: [(Material, &[u32]); 4] = [
         Material::Metal,
         hashes!("metal_solid_small" "metal_solid_medium" "metal_solid_large" "metal_hollow_small"
             "metal_hollow_medium" "metal_hollow_large" "metal_corrugated_iron" "metal_grille"
-            "metal_railing" "metal_duct" "car_metal"),
+            "metal_railing" "metal_duct" "car_metal" "metal_sheet" "metal_corrugated"
+            "metal_roof" "metal_awning" "metal_tin" "metal_aluminum" "metal_aluminium"
+            "metal_steel" "metal_painted" "metal_galvanized" "metal_thin" "metal_hollow_thin"
+            "car_metal_thin" "corrugated_iron" "tin_roof"),
     ),
     (
         Material::Glass,
@@ -41,11 +44,27 @@ const NAMES: [(Material, &[u32]); 4] = [
     ),
 ];
 
-pub fn material(hash: u32) -> Material {
+fn listed(hash: u32) -> Option<Material> {
     NAMES
         .iter()
         .find(|(_, names)| names.contains(&hash))
-        .map_or(Material::Concrete, |(m, _)| *m)
+        .map(|(m, _)| *m)
+}
+
+pub fn material(hash: u32) -> Material {
+    listed(hash).unwrap_or(Material::Concrete)
+}
+
+pub const MAX_UNSEEN: usize = 16;
+
+/// Remembers a material hash that no list names; true the first time, for up to `MAX_UNSEEN`.
+pub fn note_unseen(seen: &mut Vec<u32>, hash: u32) -> bool {
+    let new =
+        hash != 0 && listed(hash).is_none() && seen.len() < MAX_UNSEEN && !seen.contains(&hash);
+    if new {
+        seen.push(hash);
+    }
+    new
 }
 
 pub const OFFSETS: [[f32; 2]; 5] = [[0.0, 0.0], [1.2, 0.0], [-1.2, 0.0], [0.0, 1.2], [0.0, -1.2]];
@@ -174,6 +193,37 @@ mod tests {
         assert_eq!(o.material, Material::Metal);
         assert_eq!(material(joaat("leaves")), Material::Foliage);
         assert_eq!(material(1), Material::Concrete);
+    }
+
+    #[test]
+    fn awning_names_are_metal_and_unknown_hashes_log_once() {
+        for name in [
+            "metal_sheet",
+            "metal_corrugated",
+            "metal_corrugated_iron",
+            "metal_roof",
+            "metal_awning",
+            "metal_tin",
+            "metal_aluminum",
+            "metal_aluminium",
+            "metal_steel",
+            "metal_painted",
+            "metal_galvanized",
+            "metal_thin",
+            "metal_hollow_thin",
+            "car_metal_thin",
+            "corrugated_iron",
+            "tin_roof",
+        ] {
+            assert_eq!(material(joaat(name)), Material::Metal, "{name}");
+        }
+        let mut seen = Vec::new();
+        assert!(!note_unseen(&mut seen, 0) && !note_unseen(&mut seen, joaat("tin_roof")));
+        assert!(note_unseen(&mut seen, 1) && !note_unseen(&mut seen, 1));
+        for hash in 2..=16 {
+            assert!(note_unseen(&mut seen, hash));
+        }
+        assert!(!note_unseen(&mut seen, 17));
     }
 
     #[test]

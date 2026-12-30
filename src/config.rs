@@ -115,6 +115,7 @@ unsafe extern "C" fn on_action(user: usize, _id: ActionId) {
 #[derive(Clone, Copy, Debug)]
 pub struct Ids {
     transition: ConfigId,
+    manual_min: ConfigId,
     director: ConfigId,
     dryout: ConfigId,
     puddle_boost: ConfigId,
@@ -135,6 +136,8 @@ pub struct Ids {
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub transition_s: f32,
+    /// Minutes until a manual preset lets go; 0 keeps it.
+    pub manual_min: f32,
     pub director: Mode,
     pub dryout: bool,
     pub puddle_boost: f32,
@@ -190,6 +193,15 @@ pub fn register(host: Host) -> Result<Ids, String> {
             0.0,
             30.0,
             1.0,
+        )?,
+        manual_min: float(
+            "manual_weather_min",
+            "Manual weather timer (min)",
+            "Auto-release manual weather cheats after this many real minutes (0 = stay locked until Clear Weather & Resume).",
+            0.0,
+            0.0,
+            60.0,
+            5.0,
         )?,
         director: cfg
             .register_choice(
@@ -317,6 +329,7 @@ impl Ids {
         let f = |id, d, min, max| sane(c.get_float(id), d, min, max);
         Settings {
             transition_s: f(self.transition, 6.0, 0.0, 30.0),
+            manual_min: f(self.manual_min, 0.0, 0.0, 60.0),
             director: Mode::from_index(c.get_choice(self.director)),
             dryout: c.get_bool(self.dryout),
             puddle_boost: f(self.puddle_boost, 1.15, 0.5, 2.0),

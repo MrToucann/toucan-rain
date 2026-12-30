@@ -16,6 +16,8 @@ const SET_PUDDLE_OVERRIDE: u64 = 0x6A9F_030D_8D98_4D25;
 const CLEAR_PUDDLE_OVERRIDE: u64 = 0x3A56_D3FE_817F_F82F;
 const REMOVE_WETNESS: u64 = 0x35DE_CF1A_3B15_507B;
 const FORCE_LIGHTNING_FLASH: u64 = 0xAEF0_5F7F_C962_4A4D;
+const FORCE_LIGHTNING_STRIKE_AT_COORDS: u64 = 0x2E86_A683_986B_CAC8;
+const DOES_VEHICLE_HAVE_DOOR: u64 = 0x668E_1BDB_C2DA_5019;
 const CLEAR_OVERRIDE_WEATHER: u64 = 0x9001_C33C_7F5C_670E;
 const CLEAR_WEATHER_PERSIST: u64 = 0xECE1_B516_27A2_01A3;
 const SET_WEATHER_FROZEN: u64 = 0x247E_EB50_28B5_3208;
@@ -65,6 +67,10 @@ fn bits(v: f32) -> u64 {
     u64::from(v.to_bits())
 }
 
+fn pack_xy(x: f32, y: f32) -> u64 {
+    bits(x) | bits(y) << 32
+}
+
 fn vec3(r: [u64; 2]) -> Option<[f32; 3]> {
     let v = [r[0] as u32, (r[0] >> 32) as u32, r[1] as u32].map(f32::from_bits);
     v.iter().all(|c| c.is_finite()).then_some(v)
@@ -85,8 +91,12 @@ impl Game {
         natives.on_script_thread().then_some(Self(natives))
     }
 
+    fn has(self, hash: u64) -> bool {
+        self.0.exists(hash)
+    }
+
     fn call<const N: usize>(self, hash: u64, args: &[u64]) -> Option<[u64; N]> {
-        if !self.0.exists(hash) {
+        if !self.has(hash) {
             return None;
         }
         // SAFETY: on the script thread (`on_script_thread`); arg cells match each handler.
@@ -173,6 +183,22 @@ impl Game {
         self.run(FORCE_LIGHTNING_FLASH, &[]);
     }
 
+    /// A bolt at `pos`; a plain flash where the title lacks that native.
+    pub fn force_lightning_at(self, pos: [f32; 3]) -> bool {
+        if !self.has(FORCE_LIGHTNING_STRIKE_AT_COORDS) {
+            self.lightning();
+            return false;
+        }
+        if !pos.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        self.run(
+            FORCE_LIGHTNING_STRIKE_AT_COORDS,
+            &[pack_xy(pos[0], pos[1]), bits(pos[2])],
+        );
+        true
+    }
+
     pub fn release_weather(self) {
         self.run(CLEAR_OVERRIDE_WEATHER, &[]);
         self.run(CLEAR_WEATHER_PERSIST, &[]);
@@ -223,7 +249,8 @@ impl Game {
             .map_or(0, |r| r[0] as u32 as i32)
     }
 
-    /// One ray straight up. None: no answer this frame.
+    /// One ray straight up: the hit and its raw material hash (0 on a miss).
+    /// None: no answer this frame.
     pub fn overhead(
         self,
         at: [f32; 3],
@@ -231,9 +258,9 @@ impl Game {
         solid_only: bool,
         ignore: [u64; 2],
         in_vehicle: bool,
-    ) -> Option<Hit> {
+    ) -> Option<(Hit, u32)> {
         let [x, y, z] = at;
-        let flat = bits(x + offset[0]) | bits(y + offset[1]) << 32;
+        let flat = pack_xy(x + offset[0], y + offset[1]);
         let flags = probe_flags(solid_only, in_vehicle);
         let args = [
             flat,
@@ -260,7 +287,12 @@ impl Game {
         }
         // SAFETY: our buffers, written by the native.
         let [hit, material] = [0, 3].map(|i| unsafe { std::ptr::read_volatile(&out[i].0) });
-        Some((hit[0] as u32 != 0).then(|| env::material(material[0] as u32)))
+        let hash = if hit[0] as u32 != 0 {
+            material[0] as u32
+        } else {
+            0
+        };
+        Some(((hit[0] as u32 != 0).then(|| env::material(hash)), hash))
     }
 
     pub fn vehicle(self, veh: [u64; 2]) -> Option<Vehicle> {
@@ -289,6 +321,10 @@ impl Game {
                 .is_none_or(|r| r[0] & 0xFF != 0)
         });
         let doors = [0, 1, 2, 3].map(|i| {
+            // A coupe's missing rear doors must not read as ripped off.
+            if self.has(DOES_VEHICLE_HAVE_DOOR) && !self.flag(DOES_VEHICLE_HAVE_DOOR, &args(i)) {
+                return 0.0;
+            }
             let angle = self
                 .call::<1>(GET_VEHICLE_DOOR_ANGLE_RATIO, &args(i))
                 .map_or(0.0, |r| f32::from_bits(r[0] as u32));

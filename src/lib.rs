@@ -32,6 +32,10 @@ struct Runtime {
     director: Director,
     /// The weather the user asked for; holds the director off until cleared.
     manual: Option<Weather>,
+    /// Seconds left on the manual timer; 0 when none is armed.
+    manual_remaining_s: f32,
+    /// Unlisted overhead material hashes already logged.
+    unseen: Vec<u32>,
     wetness: Wetness,
     /// Whether wetness overrides are in place.
     forced_wet: bool,
@@ -85,6 +89,8 @@ impl Runtime {
         Self {
             director: Director::new(seed),
             manual: None,
+            manual_remaining_s: 0.0,
+            unseen: Vec::new(),
             wetness: Wetness::default(),
             forced_wet: false,
             cover: env::Cover::default(),
@@ -125,16 +131,41 @@ impl Runtime {
         }
     }
 
-    fn strike(&mut self, game: Game, flash: bool) {
-        if flash {
-            game.lightning();
-        }
+    fn strike(&mut self, game: Game, player: [f32; 3]) {
         let distance_m = self.rng.range(MIN_STRIKE_M, MAX_STRIKE_M);
-        let pan = audio::strike_pan(
-            self.rng.range(0.0, std::f32::consts::TAU),
-            game.camera_yaw(),
-        );
+        let azimuth = self.rng.range(0.0, std::f32::consts::TAU);
+        let (pos, pan) = aim_strike(player, distance_m, azimuth, game.camera_yaw());
+        game.force_lightning_at(pos);
         self.strikes.push((distance_m, pan));
+    }
+
+    /// Holds the director off with `weather`; returns what to tell the user.
+    fn hold(&mut self, weather: Weather, minutes: f32) -> String {
+        self.manual = Some(weather);
+        if minutes > 0.0 {
+            self.manual_remaining_s = minutes * 60.0;
+            format!("{} ({minutes:.0} min)", weather.label())
+        } else {
+            self.manual_remaining_s = 0.0;
+            format!("{} (locked)", weather.label())
+        }
+    }
+
+    /// Runs the manual timer; true when it has just let go of the weather.
+    fn manual_expired(&mut self, dt: f32, minutes: f32) -> bool {
+        if self.manual.is_none() || minutes <= 0.0 {
+            return false;
+        }
+        // The setting was turned on while the weather was locked.
+        if self.manual_remaining_s <= 0.0 {
+            self.manual_remaining_s = minutes * 60.0;
+        }
+        self.manual_remaining_s -= dt;
+        let expired = self.manual_remaining_s <= 0.0;
+        if expired {
+            self.manual = None;
+        }
+        expired
     }
 
     /// Runs one button or action; returns what to tell the user.
@@ -144,6 +175,7 @@ impl Runtime {
         request: Request,
         cfg: &Settings,
         current: Option<Weather>,
+        at: [f32; 3],
     ) -> String {
         let chosen = match request {
             Request::Drizzle => Some(Weather::Drizzle),
@@ -162,11 +194,10 @@ impl Runtime {
             // Clear is a destination, not a lock: hand the weather back.
             if weather == Weather::Clear {
                 self.clear(game, cfg, current);
-            } else {
-                self.manual = Some(weather);
-                game.set_weather(weather, cfg.transition_s, true);
+                return weather.label().into();
             }
-            return weather.label().into();
+            game.set_weather(weather, cfg.transition_s, true);
+            return self.hold(weather, cfg.manual_min);
         }
         match request {
             Request::Squall => {
@@ -176,7 +207,7 @@ impl Runtime {
                 "Florida Squall started".into()
             }
             Request::Lightning => {
-                self.strike(game, true);
+                self.strike(game, at);
                 "Lightning strike".into()
             }
             Request::Clear => {
@@ -209,6 +240,20 @@ impl Runtime {
     }
 }
 
+/// Where a bolt shows and where its thunder pans. `azimuth` is counterclockwise from +x; the
+/// bolt is drawn no farther than 900 m so it stays visible along that ray.
+fn aim_strike(player: [f32; 3], distance_m: f32, azimuth: f32, camera_yaw: f32) -> ([f32; 3], f32) {
+    let seen = distance_m.min(900.0);
+    let pos = [
+        player[0] + azimuth.cos() * seen,
+        player[1] + azimuth.sin() * seen,
+        player[2],
+    ];
+    // `strike_pan` takes a game bearing, which starts at north (+y).
+    let pan = audio::strike_pan(azimuth - std::f32::consts::FRAC_PI_2, camera_yaw);
+    (pos, pan)
+}
+
 struct ToucanRain {
     host: Host,
     ids: OnceLock<Ids>,
@@ -220,6 +265,11 @@ struct ToucanRain {
 impl ToucanRain {
     fn runtime(&self) -> std::sync::MutexGuard<'_, Runtime> {
         self.runtime.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn show(&self, message: &str) {
+        *self.toast.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((format!("Toucan Rain: {message}"), Instant::now()));
     }
 
     fn indoor_flags(&self) -> [u8; 4] {
@@ -324,11 +374,14 @@ impl NativeMod for ToucanRain {
 
         for request in REQUESTS.take() {
             frozen &= !takes_weather(request);
-            let message = rt.handle(game, request, &cfg, current);
+            let message = rt.handle(game, request, &cfg, current, at);
             if !message.is_empty() {
-                *self.toast.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some((format!("Toucan Rain: {message}"), Instant::now()));
+                self.show(&message);
             }
+        }
+        if rt.manual_expired(dt, cfg.manual_min) {
+            game.release_weather();
+            self.show("Weather resumed");
         }
 
         // The director yields to a frozen (scripted) weather and to being switched off.
@@ -410,11 +463,17 @@ impl NativeMod for ToucanRain {
 
         let (offset, solid) = rt.cover.wanted();
         let ignore = if in_vehicle { rt.vehicle.handle } else { ped };
-        if let Some(hit) = game.overhead(at, offset, solid, ignore, in_vehicle) {
+        let indoor = env::indoors(game.interior(ped), self.indoor_flags());
+        if let Some((hit, hash)) = game.overhead(at, offset, solid, ignore, in_vehicle) {
             rt.cover.record(hit);
+            if solid && !in_vehicle && !indoor && env::note_unseen(&mut rt.unseen, hash) {
+                self.host.log(
+                    LogLevel::Info,
+                    &format!("unseen overhead material hash=0x{hash:08x}"),
+                );
+            }
         }
         let above = rt.cover.smooth(dt);
-        let indoor = env::indoors(game.interior(ped), self.indoor_flags());
 
         if !cfg.audio {
             rt.feeder = None;
@@ -435,7 +494,7 @@ impl NativeMod for ToucanRain {
             rt.next_flash -= dt;
             if rt.next_flash <= 0.0 {
                 rt.next_flash = rt.rng.range(12.0, 35.0);
-                rt.strike(game, true);
+                rt.strike(game, at);
             }
         }
 
@@ -546,6 +605,41 @@ mod tests {
         }
         assert!(needs_clear_transition(false, true, Some(Weather::Clear)));
         assert!(!needs_clear_transition(false, false, Some(Weather::Clear)));
+    }
+
+    #[test]
+    fn manual_weather_lets_go_only_when_timed() {
+        let mut rt = Runtime::new(1);
+        assert_eq!(rt.hold(Weather::HeavyRain, 0.0), "Heavy Rain (locked)");
+        assert!(!rt.manual_expired(1e6, 0.0) && rt.manual.is_some());
+
+        assert_eq!(rt.hold(Weather::HeavyRain, 10.0), "Heavy Rain (10 min)");
+        assert_eq!(rt.manual_remaining_s, 600.0);
+        assert!(!rt.manual_expired(599.0, 10.0) && rt.manual.is_some());
+        assert!(rt.manual_expired(1.0, 10.0) && rt.manual.is_none());
+        assert!(!rt.manual_expired(1.0, 10.0));
+
+        // Turning the timer on while locked starts a full one.
+        rt.hold(Weather::Rain, 0.0);
+        assert!(!rt.manual_expired(1.0, 5.0));
+        assert_eq!(rt.manual_remaining_s, 299.0);
+    }
+
+    #[test]
+    fn a_bolt_and_its_thunder_share_a_direction() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let player = [10.0, 20.0, 30.0];
+        // Facing north (yaw 0), +x is to the right.
+        let (pos, pan) = aim_strike(player, 500.0, 0.0, 0.0);
+        assert_eq!(pos, [510.0, 20.0, 30.0]);
+        assert!(pan > 0.99);
+        assert!(aim_strike(player, 500.0, PI, 0.0).1 < -0.99);
+        assert!(aim_strike(player, 500.0, FRAC_PI_2, 0.0).1.abs() < 1e-3);
+        // Facing west, north is to the right.
+        assert!(aim_strike(player, 500.0, FRAC_PI_2, FRAC_PI_2).1 > 0.99);
+        // Far strikes are drawn at 900 m.
+        let far = aim_strike(player, 3_000.0, FRAC_PI_2, 0.0).0;
+        assert!((far[0] - 10.0).abs() < 1e-3 && (far[1] - 920.0).abs() < 1e-3);
     }
 
     #[test]

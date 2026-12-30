@@ -12,14 +12,16 @@ A Vanilla+ rain overhaul for Leonida: a native Linux PengVIn mod (ABI `1.6`) for
 - **Lingering puddles and dry-out:** roads stay wet after the rain and dry gradually, faster in
   the midday sun and slower at night or under overcast.
 - **Recorded rain and thunder:** CC0 car cabin and metal shelter audio, and thunder delayed by
-  distance at 343 m/s. The game's own open-air rain is left untouched.
+  distance at 343 m/s. A sealed car muffles the thunder, and each bolt is aimed where its
+  thunder pans from. The game's own open-air rain is left untouched.
 - **Live 3D rain particle tuning:** density, wind slant, mist and splashes, and volume spread.
 
 ## Controls and settings
 `Pause -> Settings -> PengVIn -> Mods -> Toucan Rain`
 
 The weather actions can also be bound to keys. Audio volumes, dry-out time, puddle depth,
-weather transition time and particle tuning are all adjustable there.
+weather transition time, an optional manual weather timer (off by default) and particle tuning
+are all adjustable there.
 
 ## Install
 Requires PengVIn with mod ABI `1.6` and title build `1.0.2.1`.

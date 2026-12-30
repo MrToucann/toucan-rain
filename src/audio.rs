@@ -104,13 +104,20 @@ pub fn cabin_hz(seal: f32) -> f32 {
     4_200.0 * (650.0f32 / 4_200.0).powf(seal.clamp(0.0, 1.0))
 }
 
-/// Air absorption: 1800 Hz close by, 260 Hz far away, 220 Hz indoors.
-pub fn thunder_cutoff_hz(indoor: bool, distance_m: f32) -> f32 {
+/// Air absorption: 1800 Hz close by, 260 Hz far away, 220 Hz indoors. A roofed cabin (`car` 0..1)
+/// caps it between 550 Hz sealed and 1800 Hz open.
+pub fn thunder_cutoff_hz(indoor: bool, car: f32, seal: f32, distance_m: f32) -> f32 {
     if indoor {
-        220.0
-    } else {
-        260.0 * (1_800.0f32 / 260.0).powf(closeness(distance_m))
+        return 220.0;
     }
+    let out_hz = 260.0 + 1_540.0 * closeness(distance_m);
+    let car_hz = 550.0 + (1.0 - seal.clamp(0.0, 1.0)) * 1_250.0;
+    out_hz.min(out_hz + (car_hz - out_hz) * car.clamp(0.0, 1.0))
+}
+
+/// Thunder level inside a sealed car.
+fn cabin_thunder_gain(car: f32, seal: f32) -> f32 {
+    1.0 - 0.22 * car.clamp(0.0, 1.0) * seal.clamp(0.0, 1.0)
 }
 
 /// 0 for the farthest strike, 1 for the nearest.
@@ -388,13 +395,15 @@ impl Engine {
 
     fn thunder_frame(&mut self, gain: f32) -> [f32; 2] {
         let indoor = self.now.indoor;
+        let (car, seal) = (self.car, self.now.seal.clamp(0.0, 1.0));
+        let gain = gain * cabin_thunder_gain(car, seal);
         let mut sum = [0.0f32; 2];
         self.storms.retain_mut(|t| {
             if t.wait > 0 {
                 t.wait -= 1;
                 return true;
             }
-            let k = coef(thunder_cutoff_hz(indoor, t.distance_m));
+            let k = coef(thunder_cutoff_hz(indoor, car, seal, t.distance_m));
             let Some(frame) = t.next(k) else {
                 return false;
             };
@@ -687,11 +696,39 @@ mod tests {
 
     #[test]
     fn thunder_dulls_with_distance_and_indoors() {
-        assert_eq!(thunder_cutoff_hz(false, MIN_STRIKE_M), 1_800.0);
-        assert!((thunder_cutoff_hz(false, MAX_STRIKE_M) - 260.0).abs() < 1e-3);
-        assert_eq!(thunder_cutoff_hz(true, MIN_STRIKE_M), 220.0);
+        let outdoor = |d| thunder_cutoff_hz(false, 0.0, 1.0, d);
+        assert_eq!(outdoor(MIN_STRIKE_M), 1_800.0);
+        assert!((outdoor(MAX_STRIKE_M) - 260.0).abs() < 1e-3);
+        assert_eq!(thunder_cutoff_hz(true, 1.0, 0.0, MIN_STRIKE_M), 220.0);
         assert_eq!(thunder_delay_s(1.0), MIN_STRIKE_M / 343.0);
         assert!(strike_pan(-FRAC_PI_2, 0.0) > 0.99);
+    }
+
+    #[test]
+    fn a_sealed_cabin_muffles_thunder_and_opening_it_lets_it_in() {
+        let cab = |car, seal| thunder_cutoff_hz(false, car, seal, MIN_STRIKE_M);
+        assert_eq!(cab(1.0, 1.0), 550.0);
+        assert_eq!(cab(1.0, 0.0), 1_800.0);
+        assert_eq!(cab(0.5, 1.0), 1_175.0);
+        // The cabin never brightens a distant rumble.
+        assert!((thunder_cutoff_hz(false, 1.0, 0.0, MAX_STRIKE_M) - 260.0).abs() < 1e-3);
+        assert!(thunder_cutoff_hz(true, 1.0, 1.0, MIN_STRIKE_M) < cab(1.0, 1.0));
+        assert!((cabin_thunder_gain(1.0, 1.0) - 0.78).abs() < 1e-6);
+        assert_eq!(cabin_thunder_gain(1.0, 0.0), 1.0);
+        assert_eq!(cabin_thunder_gain(0.0, 1.0), 1.0);
+
+        let loudness = |in_vehicle, seal| {
+            let mut e = Engine::new(8, samples());
+            e.set(Params {
+                seal,
+                ..params(in_vehicle, 0.0)
+            });
+            render_seconds(&mut e, 2.0);
+            e.thunder(MIN_STRIKE_M, 0.0);
+            peak(&render_seconds(&mut e, 2.0))
+        };
+        assert!(loudness(true, 1.0) < loudness(true, 0.0));
+        assert!(loudness(true, 1.0) < loudness(false, 1.0));
     }
 
     #[test]
