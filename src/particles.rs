@@ -83,13 +83,16 @@ pub fn scaled(base: f32, mult: f32, max: f32) -> f32 {
     }
 }
 
-/// `(particle, mist)` overrides, or `None` to leave the weather in charge.
-pub fn overrides(t: Tuning, ready: bool, rain: f32, mist: f32) -> Option<(f32, f32)> {
-    let wanted = t.enabled && ready && (t.density - 1.0).abs() > 1e-4 && rain > 0.01;
+/// `(particle, mist)` overrides, or `None` to leave the weather in charge. The particle half
+/// follows density alone; mist follows density and splash.
+pub fn overrides(t: Tuning, ready: bool, rain: f32, mist: f32) -> Option<(Option<f32>, f32)> {
+    let changed = |m: f32| (m - 1.0).abs() > 1e-4;
+    let (density, splash) = (changed(t.density), changed(t.splash));
+    let wanted = t.enabled && ready && (density || splash) && rain > 0.01;
     wanted.then(|| {
         (
-            (rain * t.density).clamp(0.0, 2.5),
-            (mist * t.density).clamp(0.0, 2.5),
+            density.then(|| (rain * t.density).clamp(0.0, 2.5)),
+            (mist * t.density * t.splash).clamp(0.0, 2.5),
         )
     })
 }
@@ -110,8 +113,8 @@ struct Snapshot {
 #[derive(Default)]
 pub struct Tuner {
     snapshot: Option<Snapshot>,
-    /// Whether the override pair holds our values.
-    forcing: bool,
+    /// Which of the `[particle, mist]` overrides hold our values.
+    forcing: [bool; 2],
     /// Whether the active rain entry has been logged.
     logged_active: bool,
 }
@@ -137,6 +140,7 @@ impl Tuner {
         // A stale snapshot is dropped, never written back.
         let Some((ptr, count)) = array(mem, base) else {
             self.snapshot = None;
+            self.logged_active = false;
             return None;
         };
         let mut log = None;
@@ -148,6 +152,7 @@ impl Tuner {
             let snapshot = Snapshot::take(mem, ptr, count)?;
             log = Some(snapshot.describe(mem, base));
             self.snapshot = Some(snapshot);
+            self.logged_active = false;
         }
         let pick = |m: f32| if t.enabled { m } else { 1.0 };
         let wanted = [
@@ -189,20 +194,16 @@ impl Tuner {
         log
     }
 
-    fn apply_overrides(&mut self, mem: &impl Mem, base: usize, wanted: Option<(f32, f32)>) {
-        match wanted {
-            Some((particle, mist)) => {
-                let a = mem.store(base + PARTICLE_OVERRIDE, particle.to_bits());
-                let b = mem.store(base + MIST_OVERRIDE, mist.to_bits());
-                self.forcing |= a || b;
+    fn apply_overrides(&mut self, mem: &impl Mem, base: usize, wanted: Option<(Option<f32>, f32)>) {
+        let values = wanted.map_or([None, None], |(particle, mist)| [particle, Some(mist)]);
+        let addrs = [PARTICLE_OVERRIDE, MIST_OVERRIDE];
+        for ((value, off), ours) in values.into_iter().zip(addrs).zip(&mut self.forcing) {
+            match value {
+                Some(v) => *ours |= mem.store(base + off, v.to_bits()),
+                // Only ours are released, so a cutscene's override survives.
+                None if *ours => *ours = !mem.store(base + off, (-1.0f32).to_bits()),
+                None => {}
             }
-            // Only ours are released, so a cutscene's override survives.
-            None if self.forcing => {
-                let a = mem.store(base + PARTICLE_OVERRIDE, (-1.0f32).to_bits());
-                let b = mem.store(base + MIST_OVERRIDE, (-1.0f32).to_bits());
-                self.forcing = !(a && b);
-            }
-            None => {}
         }
     }
 
@@ -216,6 +217,7 @@ impl Tuner {
     /// Releases the overrides and puts every field we changed back.
     pub fn restore(&mut self, mem: &impl Mem, base: usize) {
         self.release(mem, base);
+        self.logged_active = false;
         let Some(snapshot) = self.snapshot.take() else {
             return;
         };
@@ -355,7 +357,7 @@ mod tests {
         assert_eq!(m.f(ARR + 0x224), 0.5 * 1.15);
         assert_eq!(m.f(ARR + 0x128), 12.0);
         assert!((m.f(BASE + PARTICLE_OVERRIDE) - 0.6).abs() < 1e-6);
-        assert!((m.f(BASE + MIST_OVERRIDE) - 0.4 * 1.2).abs() < 1e-6);
+        assert!((m.f(BASE + MIST_OVERRIDE) - 0.4 * 1.2 * 1.15).abs() < 1e-6);
         t.restore(&m, BASE);
         for (off, v) in FIELDS.iter().zip(BASELINE) {
             assert_eq!(m.f(ARR + STRIDE + off), v);
@@ -377,22 +379,35 @@ mod tests {
         t.update(&m, BASE, TUNE, 0.0);
         assert_eq!(m.f(BASE + PARTICLE_OVERRIDE), 0.7);
         assert_eq!(overrides(TUNE, false, 1.0, 1.0), None);
-        assert_eq!(overrides(TUNE, true, 2.4, 2.4), Some((2.5, 2.5)));
-        assert_eq!(
-            overrides(
-                Tuning {
-                    density: 1.0,
-                    ..TUNE
-                },
-                true,
-                1.0,
-                1.0
-            ),
-            None
-        );
+        assert_eq!(overrides(TUNE, true, 2.4, 2.4), Some((Some(2.5), 2.5)));
+        let plain = Tuning {
+            density: 1.0,
+            splash: 1.0,
+            ..TUNE
+        };
+        assert_eq!(overrides(plain, true, 1.0, 1.0), None);
         assert_eq!(scaled(80.0, 2.0, 100.0), 100.0);
         assert_eq!(scaled(150.0, 1.0, 100.0), 150.0);
         assert_eq!(scaled(150.0, 2.0, 100.0), 150.0);
+    }
+
+    #[test]
+    fn splash_alone_scales_only_the_mist() {
+        let splashy = Tuning {
+            density: 1.0,
+            splash: 2.0,
+            ..TUNE
+        };
+        assert_eq!(overrides(splashy, true, 0.5, 0.4), Some((None, 0.8)));
+        let m = title(0.5);
+        // Someone else's particle override survives.
+        m.set(BASE + PARTICLE_OVERRIDE, 0.7);
+        let mut t = Tuner::default();
+        t.update(&m, BASE, splashy, 0.0);
+        assert_eq!(m.f(BASE + MIST_OVERRIDE), 0.8);
+        t.restore(&m, BASE);
+        assert_eq!(m.f(BASE + PARTICLE_OVERRIDE), 0.7);
+        assert_eq!(m.f(BASE + MIST_OVERRIDE), -1.0);
     }
 
     #[test]

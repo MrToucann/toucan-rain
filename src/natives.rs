@@ -76,6 +76,11 @@ fn vec3(r: [u64; 2]) -> Option<[f32; 3]> {
     v.iter().all(|c| c.is_finite()).then_some(v)
 }
 
+/// Rear windows (2, 3) of a vehicle without that door are absent, not broken.
+fn window_intact(i: u64, no_door: bool, intact: impl FnOnce() -> bool) -> bool {
+    (i >= 2 && no_door) || intact()
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Vehicle {
     pub handle: [u64; 2],
@@ -316,13 +321,18 @@ impl Game {
         // A convertible counts only with its roof fully up.
         let roofed = !open && roof_state == 0 && self.flag(DOES_VEHICLE_HAVE_ROOF, &veh);
         // A missing native reads as intact and shut.
+        let missing = |i: u64| {
+            self.has(DOES_VEHICLE_HAVE_DOOR) && !self.flag(DOES_VEHICLE_HAVE_DOOR, &args(i))
+        };
         let windows = [0, 1, 2, 3].map(|i| {
-            self.call::<1>(IS_VEHICLE_WINDOW_INTACT, &args(i))
-                .is_none_or(|r| r[0] & 0xFF != 0)
+            window_intact(i, missing(i), || {
+                self.call::<1>(IS_VEHICLE_WINDOW_INTACT, &args(i))
+                    .is_none_or(|r| r[0] & 0xFF != 0)
+            })
         });
         let doors = [0, 1, 2, 3].map(|i| {
             // A coupe's missing rear doors must not read as ripped off.
-            if self.has(DOES_VEHICLE_HAVE_DOOR) && !self.flag(DOES_VEHICLE_HAVE_DOOR, &args(i)) {
+            if missing(i) {
                 return 0.0;
             }
             let angle = self
@@ -341,6 +351,15 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coupe_has_no_broken_rear_windows() {
+        let coupe = [0, 1, 2, 3].map(|i| window_intact(i, i >= 2, || i < 2));
+        assert_eq!(coupe, [true; 4]);
+        // A real broken window still counts, front or rear.
+        assert!(!window_intact(0, true, || false));
+        assert!(!window_intact(2, false, || false));
+    }
 
     #[test]
     fn overhead_probe_in_a_vehicle_ignores_vehicles() {

@@ -53,6 +53,51 @@ struct Runtime {
     /// Thunder `(distance_m, pan)` to post after this tick's params, so it is not dropped as
     /// arriving while paused.
     strikes: Vec<(f32, f32)>,
+    was_enabled: bool,
+    was_dryout: bool,
+}
+
+/// The game's weather as of now.
+#[derive(Clone, Copy)]
+struct Sky {
+    current: Option<Weather>,
+    /// The stronger of the rain level and the weather's own rain.
+    rain: f32,
+    level: f32,
+    overcast: bool,
+}
+
+impl Sky {
+    fn read(game: Game) -> Self {
+        let (current, weather_rain, overcast) = match game.weather_state() {
+            Some((prev, next, blend)) => {
+                let (a, b) = (Weather::from_hash(prev), Weather::from_hash(next));
+                let rain = |w: Option<Weather>| w.map_or(0.0, Weather::rain);
+                let now = if blend >= 0.5 { b } else { a };
+                (
+                    now,
+                    rain(a) + (rain(b) - rain(a)) * blend,
+                    now.is_some_and(|w| w == Weather::Overcast || w.rain() > 0.0),
+                )
+            }
+            None => (None, 0.0, false),
+        };
+        let level = game.rain_level().clamp(0.0, 1.0);
+        Self {
+            current,
+            rain: level.max(weather_rain),
+            level,
+            overcast,
+        }
+    }
+}
+
+/// Flips the A/B switch if `store` accepts it; returns what to tell the user.
+fn flip(enabled: &mut bool, store: impl FnOnce(bool) -> bool) -> &'static str {
+    if store(!*enabled) {
+        *enabled = !*enabled;
+    }
+    if *enabled { "Active" } else { "Vanilla Rain" }
 }
 
 /// Requests that change the weather, and so must first thaw a frozen one.
@@ -105,6 +150,54 @@ impl Runtime {
             next_flash: 12.0,
             particles: Tuner::default(),
             strikes: Vec::new(),
+            was_enabled: false,
+            was_dryout: false,
+        }
+    }
+
+    /// Switching the mod or dry-out off also ends a dry hold.
+    fn note_switches(&mut self, enabled: bool, dryout: bool) {
+        if (self.was_enabled && !enabled) || (self.was_dryout && !dryout) {
+            self.wetness.release_dry();
+        }
+        (self.was_enabled, self.was_dryout) = (enabled, dryout);
+    }
+
+    /// Tracks and forces wetness. When not `active`, only a dry hold is kept.
+    fn drive_wetness(
+        &mut self,
+        game: Game,
+        active: bool,
+        dt: f32,
+        hour: u32,
+        sky: Sky,
+        cfg: &Settings,
+    ) {
+        if !active && !self.wetness.holding() {
+            self.wetness.reset();
+            self.unforce_wetness(game);
+            return;
+        }
+        let drying = self.wetness.forcing() && !self.wetness.holding();
+        match self.wetness.step(
+            dt,
+            sky.rain,
+            hour,
+            sky.overcast,
+            cfg.dry_minutes,
+            cfg.puddle_boost,
+        ) {
+            Some(o) => {
+                game.set_wetness(o.surface, o.puddle);
+                self.forced_wet = true;
+            }
+            None => {
+                // Dried out: without this the roads snap back to the game's leftover wetness.
+                if drying && !self.wetness.forcing() {
+                    game.remove_wetness();
+                }
+                self.unforce_wetness(game);
+            }
         }
     }
 
@@ -177,6 +270,10 @@ impl Runtime {
         current: Option<Weather>,
         at: [f32; 3],
     ) -> String {
+        // The staged squall is the mod's own director.
+        if request == Request::Squall && !cfg.enabled {
+            return "Florida Squall needs the mod enabled".into();
+        }
         let chosen = match request {
             Request::Drizzle => Some(Weather::Drizzle),
             Request::Rain => Some(Weather::Rain),
@@ -196,12 +293,14 @@ impl Runtime {
                 self.clear(game, cfg, current);
                 return weather.label().into();
             }
+            self.wetness.release_dry();
             game.set_weather(weather, cfg.transition_s, true);
             return self.hold(weather, cfg.manual_min);
         }
         match request {
             Request::Squall => {
                 self.manual = None;
+                self.wetness.release_dry();
                 let first = self.director.start(false);
                 game.set_weather(first, cfg.transition_s, true);
                 "Florida Squall started".into()
@@ -215,11 +314,11 @@ impl Runtime {
                 "Weather cleared".into()
             }
             Request::Dry => {
-                self.wetness.reset();
-                self.unforce_wetness(game);
-                // Also when nothing is forced here: an earlier run may have left an override.
-                game.clear_wetness();
+                self.wetness.force_dry();
                 game.remove_wetness();
+                // Held from now on, or the game restores its ambient wetness next frame.
+                game.set_wetness(0.0, 0.0);
+                self.forced_wet = true;
                 "Roads dried".into()
             }
             _ => String::new(),
@@ -330,7 +429,7 @@ impl NativeMod for ToucanRain {
         let Some(game) = Game::on_script_thread(self.host.natives()) else {
             return;
         };
-        let cfg = ids.read(self.host);
+        let mut cfg = ids.read(self.host);
         let dt = if dt.is_finite() {
             dt.clamp(0.0, 0.25) as f32
         } else {
@@ -356,34 +455,58 @@ impl NativeMod for ToucanRain {
             return;
         };
 
-        let (current, weather_rain, overcast) = match game.weather_state() {
-            Some((prev, next, blend)) => {
-                let (a, b) = (Weather::from_hash(prev), Weather::from_hash(next));
-                let rain = |w: Option<Weather>| w.map_or(0.0, Weather::rain);
-                let now = if blend >= 0.5 { b } else { a };
-                (
-                    now,
-                    rain(a) + (rain(b) - rain(a)) * blend,
-                    now.is_some_and(|w| w == Weather::Overcast || w.rain() > 0.0),
-                )
-            }
-            None => (None, 0.0, false),
-        };
-        let level = game.rain_level().clamp(0.0, 1.0);
-        let rain = level.max(weather_rain);
+        let mut sky = Sky::read(game);
         let hour = game.hour();
         let mut frozen = game.weather_frozen();
 
-        for request in REQUESTS.take() {
+        let requests: Vec<Request> = REQUESTS.take().collect();
+        // The A/B switch goes first, so everything else this tick sees the new side.
+        if requests.contains(&Request::Toggle) {
+            let store = |on| self.host.config().set_bool(ids.enabled, on);
+            self.show(flip(&mut cfg.enabled, store));
+        }
+        rt.note_switches(cfg.enabled, cfg.dryout);
+        let mut weather_changed = false;
+        for request in requests {
+            weather_changed |= takes_weather(request);
             frozen &= !takes_weather(request);
-            let message = rt.handle(game, request, &cfg, current, at);
+            let message = rt.handle(game, request, &cfg, sky.current, at);
             if !message.is_empty() {
                 self.show(&message);
             }
         }
+        if weather_changed {
+            sky = Sky::read(game);
+        }
+        let Sky {
+            current,
+            rain,
+            level,
+            ..
+        } = sky;
         if rt.manual_expired(dt, cfg.manual_min) {
             game.release_weather();
             self.show("Weather resumed");
+        }
+
+        if !cfg.enabled {
+            // A squall's weather persists, so hand it back along with the wind.
+            if rt.director.running() {
+                rt.drop_squall(game);
+                if !frozen {
+                    game.release_weather();
+                }
+            }
+            rt.particles
+                .restore(&HostMem(self.host), self.host.title_base());
+            rt.drive_wetness(game, false, dt, hour, sky, &cfg);
+            rt.forget_surroundings();
+            rt.position = None;
+            rt.strikes.clear();
+            if let Some(f) = &rt.feeder {
+                f.send(Msg::Params(Params::default()));
+            }
+            return;
         }
 
         // The director yields to a frozen (scripted) weather and to being switched off.
@@ -420,21 +543,7 @@ impl NativeMod for ToucanRain {
             self.host.log(LogLevel::Info, &found);
         }
 
-        if cfg.dryout {
-            match rt
-                .wetness
-                .step(dt, rain, hour, overcast, cfg.dry_minutes, cfg.puddle_boost)
-            {
-                Some(o) => {
-                    game.set_wetness(o.surface, o.puddle);
-                    rt.forced_wet = true;
-                }
-                None => rt.unforce_wetness(game),
-            }
-        } else {
-            rt.wetness.reset();
-            rt.unforce_wetness(game);
-        }
+        rt.drive_wetness(game, cfg.dryout, dt, hour, sky, &cfg);
 
         let moved = rt.position.map_or(0.0, |p| {
             (0..3).map(|i| (at[i] - p[i]).powi(2)).sum::<f32>().sqrt() / dt
@@ -590,6 +699,32 @@ mod tests {
         assert_eq!(audio_rain(1.0, true, 2.5), 1.45);
         assert_eq!(audio_rain(0.6, false, 2.0), 0.6);
         assert_eq!(audio_rain(0.0, true, 2.0), 0.0);
+    }
+
+    #[test]
+    fn toggle_flips_the_ab_switch() {
+        let mut on = true;
+        assert_eq!(flip(&mut on, |v| !v), "Vanilla Rain");
+        assert!(!on);
+        assert_eq!(flip(&mut on, |v| v), "Active");
+        assert!(on);
+        // A rejected write changes nothing.
+        assert_eq!(flip(&mut on, |_| false), "Active");
+        assert!(on && !takes_weather(Request::Toggle));
+    }
+
+    #[test]
+    fn switching_off_ends_a_dry_hold_but_dry_still_works_after() {
+        let mut rt = Runtime::new(1);
+        rt.note_switches(true, true);
+        rt.wetness.force_dry();
+        rt.note_switches(false, true);
+        assert!(!rt.wetness.holding());
+        rt.wetness.force_dry();
+        rt.note_switches(false, true);
+        assert!(rt.wetness.holding());
+        rt.note_switches(false, false);
+        assert!(!rt.wetness.holding());
     }
 
     #[test]

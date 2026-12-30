@@ -8,7 +8,7 @@ version = "0.1.0"
 
 [[package]]
 name = "toucan_rain"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "pengvin-mod",
 ]

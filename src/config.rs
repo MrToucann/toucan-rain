@@ -23,10 +23,11 @@ pub enum Request {
     Clear,
     Dry,
     Cycle,
+    Toggle,
 }
 
 impl Request {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Drizzle,
         Self::Rain,
         Self::HeavyRain,
@@ -37,6 +38,7 @@ impl Request {
         Self::Clear,
         Self::Dry,
         Self::Cycle,
+        Self::Toggle,
     ];
 
     /// `(id, label, description)`.
@@ -64,6 +66,11 @@ impl Request {
                 "Cycle Rain Preset",
                 "Clear to tropical storm in steps.",
             ),
+            Self::Toggle => (
+                "toggle",
+                "Toggle Mod / Vanilla Rain",
+                "Instant A/B switch between Toucan Rain and vanilla rain.",
+            ),
         }
     }
 }
@@ -73,10 +80,17 @@ pub struct Requests(AtomicU32);
 impl Requests {
     pub fn push(&self, request: Request) {
         let bit = 1 << request as u32;
+        // Two presses of the A/B switch before a tick cancel out.
+        if request == Request::Toggle {
+            self.0.fetch_xor(bit, Ordering::AcqRel);
+            return;
+        }
         // Presses can wait out a pause menu, so of those that set the weather the last one wins.
-        let replaced = match request {
-            Request::Lightning | Request::Dry => 0,
-            _ => !(1 << Request::Lightning as u32 | 1 << Request::Dry as u32),
+        let kept = [Request::Lightning, Request::Dry, Request::Toggle];
+        let replaced = if kept.contains(&request) {
+            0
+        } else {
+            !kept.iter().fold(0, |m, r| m | 1 << *r as u32)
         };
         let mut bits = self.0.load(Ordering::Acquire);
         while let Err(now) = self.0.compare_exchange_weak(
@@ -114,6 +128,7 @@ unsafe extern "C" fn on_action(user: usize, _id: ActionId) {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Ids {
+    pub enabled: ConfigId,
     transition: ConfigId,
     manual_min: ConfigId,
     director: ConfigId,
@@ -135,6 +150,8 @@ pub struct Ids {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
+    /// Off is 100% vanilla rain.
+    pub enabled: bool,
     pub transition_s: f32,
     /// Minutes until a manual preset lets go; 0 keeps it.
     pub manual_min: f32,
@@ -163,6 +180,17 @@ pub fn sane(v: f64, default: f32, min: f32, max: f32) -> f32 {
 pub fn register(host: Host) -> Result<Ids, String> {
     let cfg = host.config();
     let fail = |key: &str| format!("could not register {key}");
+    // First, so it sits at the top of the settings page.
+    let enabled = cfg
+        .register_bool(
+            "enabled",
+            "Mod enabled",
+            "Master A/B switch: turn off for 100% vanilla GTA VI rain.",
+            true,
+            None,
+            0,
+        )
+        .ok_or_else(|| fail("enabled"))?;
     for (i, r) in Request::ALL.into_iter().enumerate() {
         let (key, label, description) = r.info();
         if r != Request::Cycle {
@@ -185,6 +213,7 @@ pub fn register(host: Host) -> Result<Ids, String> {
             .ok_or_else(|| fail(key))
     };
     Ok(Ids {
+        enabled,
         transition: float(
             "transition",
             "Weather transition (s)",
@@ -328,6 +357,7 @@ impl Ids {
         let c = host.config();
         let f = |id, d, min, max| sane(c.get_float(id), d, min, max);
         Settings {
+            enabled: c.get_bool(self.enabled),
             transition_s: f(self.transition, 6.0, 0.0, 30.0),
             manual_min: f(self.manual_min, 0.0, 0.0, 60.0),
             director: Mode::from_index(c.get_choice(self.director)),
@@ -366,6 +396,20 @@ mod tests {
         assert_eq!(r.take().count(), 0);
         assert_eq!(sane(f64::NAN, 6.0, 0.0, 30.0), 6.0);
         assert_eq!(sane(99.0, 6.0, 0.0, 30.0), 30.0);
+    }
+
+    #[test]
+    fn toggle_presses_pair_up_and_survive_weather_requests() {
+        let r = Requests(AtomicU32::new(0));
+        r.push(Request::Toggle);
+        r.push(Request::Rain);
+        assert_eq!(
+            r.take().collect::<Vec<_>>(),
+            [Request::Rain, Request::Toggle]
+        );
+        r.push(Request::Toggle);
+        r.push(Request::Toggle);
+        assert_eq!(r.take().count(), 0);
     }
 
     #[test]

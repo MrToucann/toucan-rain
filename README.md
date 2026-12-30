@@ -4,6 +4,8 @@ A Vanilla+ rain overhaul for Leonida: a native Linux PengVIn mod (ABI `1.6`) for
 `1.0.2.1`.
 
 ## Features
+- **A/B master toggle:** the `Mod enabled` setting, or the `Toggle Mod / Vanilla Rain` button and
+  hotkey, switches to vanilla rain and back. Weather buttons and Dry Roads Now keep working.
 - **Quick-trigger rain and storm controls:** Settings buttons and bindable hotkeys for drizzle,
   rain, heavy rain, thunderstorm, tropical storm, squall, lightning strike, clear and dry roads,
   plus a preset cycle.

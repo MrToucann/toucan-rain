@@ -1,5 +1,5 @@
 name = "Toucan Rain"
-version = "1.0.4"
+version = "1.0.5"
 author = "mr.toucann"
 description = "Vanilla+ rain overhaul for Leonida: Florida squalls, lingering puddles & gradual dry-out, CC0 metal-roof cabin/shelter audio & delayed thunder, live 3D rain particle tuning, and quick-trigger weather controls."
 library = "libtoucan_rain.so"
