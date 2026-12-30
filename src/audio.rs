@@ -324,13 +324,16 @@ impl Engine {
 
     fn glide_params(&mut self) {
         let k = 1.0 - (-(CHUNK_FRAMES as f32) / RATE / 0.25).exp();
+        // Rain level drifts on a slower atmospheric time constant than the snappy 0.25 s
+        // glide used for everything else, so a shift from drizzle to rain takes seconds.
+        let k_rain = 1.0 - (-(CHUNK_FRAMES as f32) / RATE / 3.0).exp();
         let t = self.target;
         let n = &mut self.now;
+        n.rain += (t.rain - n.rain) * k_rain;
         let car = t.in_vehicle && !t.indoor;
         let outside = !t.in_vehicle && !t.indoor;
         let metal = outside && t.material == Material::Metal;
         for (v, to) in [
-            (&mut n.rain, t.rain),
             (&mut n.roof, t.roof),
             (&mut n.foliage, t.foliage),
             (&mut n.seal, t.seal),
@@ -594,6 +597,9 @@ mod tests {
         }
     }
 
+    /// Long enough for the 3 s rain glide to settle (about 2% of a step left at 12 s).
+    const SETTLE_S: f32 = 12.0;
+
     fn render_seconds(e: &mut Engine, seconds: f32) -> Vec<f32> {
         let mut all = Vec::new();
         let mut block = [0.0f32; CHUNK_FRAMES * 2];
@@ -615,8 +621,13 @@ mod tests {
             seal,
             ..params(true, rain)
         });
-        let out = render_seconds(&mut e, 3.0);
-        let left: Vec<f32> = out.iter().step_by(2).copied().skip(96_000).collect();
+        let out = render_seconds(&mut e, SETTLE_S);
+        let left: Vec<f32> = out
+            .iter()
+            .step_by(2)
+            .copied()
+            .skip(10 * RATE as usize)
+            .collect();
         assert!(peak(&left) > 0.005 && peak(&left) <= 1.0);
         left.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f32>()
             / left.iter().map(|x| x.abs()).sum::<f32>()
@@ -660,7 +671,7 @@ mod tests {
     fn settled_rms(set: Samples, params: Params) -> f32 {
         let mut e = Engine::new(7, set);
         e.set(params);
-        let out = render_seconds(&mut e, 3.0);
+        let out = render_seconds(&mut e, SETTLE_S);
         let tail = &out[out.len() - 9_600..];
         (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt()
     }
@@ -722,6 +733,19 @@ mod tests {
         let at = |set: &Samples, r| settled_rms(set.clone(), params(true, r));
         assert!(at(&light, 0.2) > 10.0 * at(&heavy, 0.2));
         assert!(at(&heavy, 0.95) > 10.0 * at(&light, 0.95));
+    }
+
+    #[test]
+    fn rain_level_glides_over_seconds_not_a_quarter_second() {
+        let mut e = Engine::new(3, samples());
+        e.set(params(true, 0.2));
+        render_seconds(&mut e, SETTLE_S);
+        assert!((e.now.rain - 0.2).abs() < 0.01, "{}", e.now.rain);
+        e.set(params(true, 0.6));
+        render_seconds(&mut e, 1.0);
+        assert!(e.now.rain < 0.4, "still gliding after 1 s: {}", e.now.rain);
+        render_seconds(&mut e, SETTLE_S);
+        assert!((e.now.rain - 0.6).abs() < 0.02, "{}", e.now.rain);
     }
 
     #[test]
